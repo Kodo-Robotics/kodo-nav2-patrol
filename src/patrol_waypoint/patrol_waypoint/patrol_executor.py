@@ -12,7 +12,7 @@ from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import Pose2D, PoseStamped
 from nav2_msgs.action import NavigateThroughPoses
 from patrol_interfaces.msg import PatrolState
-from patrol_interfaces.srv import ListRoutes, StartPatrol
+from patrol_interfaces.srv import ListRoutes, StartPatrol, GetRoute
 from rclpy.action import ActionClient
 from rclpy.action.client import ClientGoalHandle
 from rclpy.node import Node
@@ -38,6 +38,7 @@ class PatrolExecutor(Node):
         self._state: int = PatrolState.IDLE
         self._route_name: str = ""
         self._waypoints: List[Pose2D] = []
+        self._current_waypoint_index: int = 0
         self._goal_handle: Optional[ClientGoalHandle] = None
 
         self._nav_client = ActionClient(self, NavigateThroughPoses, "navigate_through_poses")
@@ -49,9 +50,11 @@ class PatrolExecutor(Node):
         )
         self._state_pub = self.create_publisher(PatrolState, "patrol/state", latched_qos)
 
+        # Service servers
         self.create_service(StartPatrol, "patrol/start", self._on_start)
         self.create_service(Trigger, "patrol/stop", self._on_stop)
         self.create_service(ListRoutes, "patrol/list_routes", self._on_list_routes)
+        self.create_service(GetRoute, "patrol/get_route", self._on_get_route)
 
         self._publish_state()
         self.get_logger().info("PatrolExecutor ready.")
@@ -87,6 +90,7 @@ class PatrolExecutor(Node):
         msg.state = self._state
         msg.route_name = self._route_name
         msg.n_waypoints = len(self._waypoints)
+        msg.current_waypoint_index = self._current_waypoint_index
         self._state_pub.publish(msg)
 
     def _cancel_goal(self) -> None:
@@ -95,6 +99,21 @@ class PatrolExecutor(Node):
             self._goal_handle = None
 
     # Service handlers
+
+    def _on_get_route(
+        self, request: GetRoute.Request, response: GetRoute.Response
+    ) -> GetRoute.Response:
+        try:
+            waypoints = self._load_waypoints(request.route_name)
+        except Exception as exc:
+            response.success = False
+            response.message = str(exc)
+            response.waypoints = []
+            return response
+        response.success = True
+        response.message = ""
+        response.waypoints = waypoints
+        return response
 
     def _on_list_routes(
         self, _: ListRoutes.Request, response: ListRoutes.Response
@@ -129,6 +148,7 @@ class PatrolExecutor(Node):
         self._cancel_goal()
         self._route_name = ""
         self._waypoints = []
+        self._current_waypoint_index = 0
         self._set_state(PatrolState.IDLE)
         response.success = True
         response.message = "Patrol stopped."
@@ -150,8 +170,13 @@ class PatrolExecutor(Node):
         self.get_logger().info(
             f"Sending {len(goal.poses)} waypoint(s) for route '{self._route_name}'."
         )
-        future = self._nav_client.send_goal_async(goal)
+        future = self._nav_client.send_goal_async(goal, feedback_callback=self._on_feedback)
         future.add_done_callback(self._on_goal_accepted)
+
+    def _on_feedback(self, feedback_msg) -> None:
+        remaining = feedback_msg.feedback.number_of_poses_remaining
+        self._current_waypoint_index = len(self._waypoints) - remaining
+        self._publish_state()
 
     def _on_goal_accepted(self, future) -> None:
         handle: ClientGoalHandle = future.result()
@@ -171,6 +196,9 @@ class PatrolExecutor(Node):
         if status == GoalStatus.STATUS_SUCCEEDED:
             self.get_logger().info("All waypoints reached. Patrol COMPLETED.")
             self._set_state(PatrolState.COMPLETED)
+        elif status == GoalStatus.STATUS_CANCELED:
+            self.get_logger().info("Navigation cancelled externally. Patrol PAUSED.")
+            self._set_state(PatrolState.PAUSED)
         else:
             self.get_logger().warning(f"NavigateThroughPoses ended with status {status}.")
             self._set_state(PatrolState.FAILED)
